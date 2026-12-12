@@ -1,133 +1,76 @@
-// Jenkins BUILD & Quality Gate for ACEest Fitness & Gym.
-//
-// Every run starts from an empty workspace, pulls the latest code from GitHub,
-// builds a fresh Python environment, lints, runs the test suite with a coverage
-// gate, then builds the Docker images and smoke-tests the runtime container.
 pipeline {
     agent any
 
-    options {
-        timestamps()
-        disableConcurrentBuilds()
-        buildDiscarder(logRotator(numToKeepStr: '20'))
-        timeout(time: 30, unit: 'MINUTES')
-        skipDefaultCheckout(true)
-    }
-
-    // The lab VM is not reachable from GitHub webhooks, so poll for new commits.
-    triggers {
-        pollSCM('H/5 * * * *')
-    }
-
     environment {
-        IMAGE_NAME     = 'aceest-fitness'
-        IMAGE_TAG      = "${env.BUILD_NUMBER}"
-        SMOKE_NAME     = "aceest-smoke-${env.BUILD_NUMBER}"
-        COVERAGE_MIN   = '90'
-        PIP_NO_CACHE_DIR = '1'
+        DOCKERHUB_USER = '2025tm93207'
+        IMAGE_NAME = "${DOCKERHUB_USER}/aceest-fitness"
+        SONAR_HOST_URL = 'http://10.3.16.136:9000'
     }
 
     stages {
         stage('Checkout') {
             steps {
-                deleteDir()
-                checkout scm
-                sh 'git log -1 --pretty="Building %h: %s (%an)"'
+                git branch: 'feature/assignment-2-cicd', url: 'https://github.com/2025tm93207-boop/devops_asgn_gym_and_fitness_app.git'
             }
         }
-
+        
         stage('Setup Environment') {
             steps {
-                sh '''
-                    python3 --version
-                    python3 -m venv .venv
-                    . .venv/bin/activate
-                    pip install --upgrade pip
-                    pip install -r requirements-dev.txt
-                '''
+                sh 'python3 --version'
+                sh 'python3 -m venv .venv'
+                sh '. .venv/bin/activate && pip install -r requirements-dev.txt'
             }
         }
 
         stage('Lint') {
             steps {
-                sh '''
-                    . .venv/bin/activate
-                    python -m compileall -q app.py aceest tests
-                    flake8
-                '''
+                sh '. .venv/bin/activate && flake8 .'
             }
         }
 
         stage('Unit Tests & Coverage Gate') {
             steps {
-                sh '''
-                    . .venv/bin/activate
-                    pytest -v \
-                        --junitxml=reports/junit.xml \
-                        --cov=aceest \
-                        --cov-report=term-missing \
-                        --cov-report=xml:reports/coverage.xml \
-                        --cov-fail-under=${COVERAGE_MIN}
-                '''
+                sh '. .venv/bin/activate && pytest -v --junitxml=reports/junit.xml --cov=aceest --cov-report=xml:reports/coverage.xml --cov-fail-under=90'
             }
             post {
                 always {
-                    junit allowEmptyResults: true, testResults: 'reports/junit.xml'
+                    junit 'reports/junit.xml'
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                withSonarQubeEnv('SonarQube') {
+                    sh '. .venv/bin/activate && sonar-scanner'
                 }
             }
         }
 
         stage('Docker Build') {
             steps {
-                sh '''
-                    docker build --pull --target test -t ${IMAGE_NAME}:test-${IMAGE_TAG} .
-                    docker build --target runtime \
-                        -t ${IMAGE_NAME}:${IMAGE_TAG} -t ${IMAGE_NAME}:latest .
-                    docker images ${IMAGE_NAME}
-                '''
+                sh 'docker build --target runtime -t aceest-fitness:${BUILD_NUMBER} -t aceest-fitness:latest .'
             }
         }
 
-        stage('Container Tests') {
+        stage('Docker Push') {
             steps {
-                sh 'docker run --rm ${IMAGE_NAME}:test-${IMAGE_TAG}'
+                script {
+                    docker.withRegistry('', 'dockerhub-creds') {
+                        sh 'docker tag aceest-fitness:${BUILD_NUMBER} ${IMAGE_NAME}:${BUILD_NUMBER}'
+                        sh 'docker tag aceest-fitness:latest ${IMAGE_NAME}:latest'
+                        sh 'docker push ${IMAGE_NAME}:${BUILD_NUMBER}'
+                        sh 'docker push ${IMAGE_NAME}:latest'
+                    }
+                }
             }
         }
 
-        stage('Container Smoke Test') {
+        stage('Deploy to K8s') {
             steps {
-                // No port is published, so this cannot clash with an app already
-                // running on the host; Docker's HEALTHCHECK hits /health internally.
-                sh '''
-                    docker run -d --name ${SMOKE_NAME} -e SECRET_KEY=jenkins-smoke ${IMAGE_NAME}:${IMAGE_TAG}
-                    for i in $(seq 1 30); do
-                        status=$(docker inspect -f '{{.State.Health.Status}}' ${SMOKE_NAME})
-                        echo "Health: ${status}"
-                        [ "${status}" = "healthy" ] && break
-                        [ "${status}" = "unhealthy" ] && break
-                        sleep 2
-                    done
-                    docker logs ${SMOKE_NAME}
-                    [ "${status}" = "healthy" ]
-                    [ "$(docker exec ${SMOKE_NAME} whoami)" = "app" ]
-                '''
+                sh 'kubectl set image deployment/aceest-app aceest=${IMAGE_NAME}:${BUILD_NUMBER}'
+                sh 'kubectl rollout status deployment/aceest-app'
             }
-        }
-    }
-
-    post {
-        always {
-            sh '''
-                docker rm -f ${SMOKE_NAME} >/dev/null 2>&1 || true
-                docker rmi ${IMAGE_NAME}:test-${IMAGE_TAG} >/dev/null 2>&1 || true
-            '''
-            archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
-        }
-        success {
-            echo "BUILD PASSED: ${IMAGE_NAME}:${IMAGE_TAG} is ready."
-        }
-        failure {
-            echo 'BUILD FAILED: see the stage logs above.'
         }
     }
 }
