@@ -1,0 +1,19 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aceest-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: aceest
+  template:
+    metadata:
+      labels:
+        app: aceest
+    spec:
+      containers:
+      - name: aceest
+        image: 2025tm93207/aceest-fitness:v1
+        ports:
+        - containerPort: 5000
