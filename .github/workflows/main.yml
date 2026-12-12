@@ -23,8 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 = Rocky Linux 9 system Python, 3.12 = Docker base image
-        python-version: ["3.9", "3.12"]
+        python-version: ["3.10", "3.12"]
     steps:
       - name: Check out code
         uses: actions/checkout@v7
